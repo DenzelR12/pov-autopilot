@@ -61,6 +61,12 @@ resource "pagerduty_schedule" "commerce_primary" {
     rotation_turn_length_seconds = 604800
     users                        = [pagerduty_user.ana_rivera_acme_example.id, pagerduty_user.ben_okafor_acme_example.id, pagerduty_user.chloe_tan_acme_example.id]
   }
+}
+
+resource "pagerduty_schedule" "commerce_primary_2" {
+  name      = "commerce primary (2)"
+  time_zone = "America/New_York"
+  teams     = [pagerduty_team.commerce.id]
   layer {
     name                         = "weekend cover"
     start                        = "2026-11-07T14:00:00+00:00"
@@ -104,12 +110,20 @@ resource "pagerduty_escalation_policy" "commerce_escalation" {
       type = "schedule_reference"
       id   = pagerduty_schedule.commerce_primary.id
     }
+    target {
+      type = "schedule_reference"
+      id   = pagerduty_schedule.commerce_primary_2.id
+    }
   }
   rule {
     escalation_delay_in_minutes = 15
     target {
       type = "schedule_reference"
       id   = pagerduty_schedule.commerce_primary.id
+    }
+    target {
+      type = "schedule_reference"
+      id   = pagerduty_schedule.commerce_primary_2.id
     }
   }
   rule {

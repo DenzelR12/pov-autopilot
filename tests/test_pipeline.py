@@ -148,7 +148,7 @@ def test_opsgenie_restrictions_convert(og_design):
     plat = next(s for s in og_design.schedules if s.name == "platform business hours")
     r = plat.layers[0].restrictions[0]
     assert r == {"type": "daily_restriction", "start_time_of_day": "08:00:00", "duration_seconds": 37800}
-    weekend = next(s for s in og_design.schedules if s.name == "commerce primary").layers[1]
+    weekend = next(s for s in og_design.schedules if s.name == "commerce primary (2)").layers[0]
     w = weekend.restrictions[0]
     assert w["type"] == "weekly_restriction" and w["start_day_of_week"] == 6
     assert w["duration_seconds"] == 48 * 3600
@@ -166,6 +166,54 @@ def test_opsgenie_terraform_is_valid_hcl(og_design):
     _parse_all(files)
     assert 'resource "pagerduty_user"' in files["main.tf"]
     assert "default_escalation_policy_id" in files["variables.tf"]
+
+
+def _og_bundle(*restrictions, **extra):
+    rots = [{"name": f"r{i}", "type": "weekly", "startDate": "2026-11-02T09:00:00Z",
+             "participants": [{"type": "user", "username": f"u{i}@x.example"}],
+             **({"timeRestriction": tr} if tr else {}), **extra}
+            for i, tr in enumerate(restrictions)]
+    return {"teams": [{"id": "t", "name": "ops"}],
+            "schedules": [{"name": "ops", "ownerTeam": {"name": "ops"}, "rotations": rots}],
+            "escalations": [{"name": "esc", "ownerTeam": {"name": "ops"}, "rules": [
+                {"delay": {"timeAmount": 0}, "recipient": {"type": "schedule", "name": "ops"}},
+                {"delay": {"timeAmount": 5}, "recipient": {"type": "team", "name": "ops"}}]}]}
+
+
+def _hours(start, end):
+    return {"type": "time-of-day", "restriction": {
+        "startHour": start, "startMin": 0, "endHour": end, "endMin": 0}}
+
+
+def test_opsgenie_overlapping_rotations_keep_everyone_on_call():
+    d = opsgenie.convert(_og_bundle(None, None))
+    assert [[l.users for l in s.layers] for s in d.schedules] == [[["u0@x.example"]], [["u1@x.example"]]]
+    for rule in d.escalation_policies[0].rules:  # direct schedule and team recipients
+        assert [t.ref for t in rule.targets] == ["ops", "ops (2)"]
+    assert any("rotations overlap" in n for n in d.notes)
+    main_tf = terraform.render(d)["main.tf"]
+    assert main_tf.count("pagerduty_schedule.ops.id") == main_tf.count("pagerduty_schedule.ops_2.id") == 2
+
+
+@pytest.mark.parametrize("a, b, schedules", [
+    (_hours(8, 20), _hours(20, 8), 1),   # follow the sun, handoff at the same minute
+    (_hours(8, 20), _hours(19, 8), 2),   # one shared hour
+    (_hours(22, 6), _hours(5, 9), 2),    # overlap after midnight
+])
+def test_opsgenie_splits_only_when_hours_overlap(a, b, schedules):
+    assert len(opsgenie.convert(_og_bundle(a, b)).schedules) == schedules
+
+
+def test_opsgenie_split_name_does_not_collide():
+    b = _og_bundle(None, None)
+    b["schedules"].append({**b["schedules"][0], "name": "ops 2", "rotations": b["schedules"][0]["rotations"][:1]})
+    slugs = [design.slug(s.name) for s in opsgenie.convert(b).schedules]
+    assert len(slugs) == len(set(slugs)) == 3
+
+
+def test_opsgenie_rotation_end_date_is_reported():
+    d = opsgenie.convert(_og_bundle(None, endDate="2026-12-01T09:00:00Z"))
+    assert any("no end date" in n for n in d.notes)
 
 
 # Replay -------------------------------------------------------------------

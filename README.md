@@ -90,6 +90,7 @@ Business case flags: `--engineer-cost-per-hour`, `--minutes-lost-per-interruptio
 
 * **Escalation timing:** Opsgenie delays count from alert creation; PagerDuty delays are the wait before the next rule. Absolute delays `0, 10, 25` become waits `10, 15, 15`, and rules that fire at the same moment are merged into one rule with several targets.
 * **Time restrictions:** `time-of-day` becomes a `daily_restriction`, `weekday-and-time-of-day` becomes `weekly_restriction`s, including spans across midnight and weekends.
+* **Overlapping rotations:** Opsgenie pages everyone whose rotation is active, while a PagerDuty schedule has one person on call at a time. Rotations that share any hour become separate schedules, targeted by the same escalation rule, and the split is listed as a gap to check.
 * **Team recipients** map to the team's schedule; unknown users referenced only in escalations are still created.
 
 Anything without a one to one mapping (empty "no one" slots, `notify next` on call, `if-not-closed` conditions, a first rule that waited before notifying, services whose team has no policy) is written to `migration_gaps.md` so the SA walks the customer through each decision. See [`examples/acme_migration`](examples/acme_migration).
@@ -113,7 +114,7 @@ cd ../.. && pdsa replay datadog_export.csv --storm 0 --send          # watch the
 pytest -q
 ```
 
-38 tests cover every supported monitoring tool export, normalization, every funnel stage, Opsgenie delay and restriction math, gap reporting, Events API payloads, key redaction, and HCL validity of all generated Terraform. [`ci/github-actions-ci.yml`](ci/github-actions-ci.yml) also runs `terraform validate` against fresh and example outputs; move it to `.github/workflows/` to enable it.
+44 tests cover every supported monitoring tool export, normalization, every funnel stage, Opsgenie delay and restriction math, gap reporting, Events API payloads, key redaction, and HCL validity of all generated Terraform. [`ci/github-actions-ci.yml`](ci/github-actions-ci.yml) also runs `terraform validate` against fresh and example outputs; move it to `.github/workflows/` to enable it.
 
 ## Limits
 
