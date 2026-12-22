@@ -16,7 +16,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-from .design import Design, EscalationPolicy, EscalationRule, Layer, Schedule, Service, Target
+from .design import Design, EscalationPolicy, EscalationRule, Layer, Schedule, Service, Target, slug
 
 ROTATION_SECONDS = {"hourly": 3600, "daily": 86400, "weekly": 604800}
 OG_DAYS = {"monday": 1, "tuesday": 2, "wednesday": 3, "thursday": 4,
@@ -89,6 +89,43 @@ def _restrictions(tr: dict | None, notes: list[str], where: str) -> list[dict]:
     return []
 
 
+WEEK_MIN = 7 * 1440
+
+
+def _coverage(layer: Layer) -> list[tuple[int, int]]:
+    """Minutes of the week (Monday 00:00 = 0) a layer can be on call, as [start, end) spans."""
+    if not layer.restrictions:
+        return [(0, WEEK_MIN)]
+    spans = []
+    for r in layer.restrictions:
+        h, m, _ = (int(x) for x in r["start_time_of_day"].split(":"))
+        days = [r["start_day_of_week"]] if r["type"] == "weekly_restriction" else range(1, 8)
+        for day in days:
+            start = (day - 1) * 1440 + h * 60 + m
+            end = start + r["duration_seconds"] // 60
+            spans.append((start, min(end, WEEK_MIN)))
+            if end > WEEK_MIN:  # runs past Sunday midnight
+                spans.append((0, end - WEEK_MIN))
+    return spans
+
+
+def _overlap(a: Layer, b: Layer) -> bool:
+    return any(s1 < e2 and s2 < e1 for s1, e1 in _coverage(a) for s2, e2 in _coverage(b))
+
+
+def _split_overlaps(layers: list[Layer]) -> list[list[Layer]]:
+    """Group layers so that no two layers in the same group are ever on call together."""
+    groups: list[list[Layer]] = []
+    for layer in layers:
+        for group in groups:
+            if not any(_overlap(layer, other) for other in group):
+                group.append(layer)
+                break
+        else:
+            groups.append([layer])
+    return groups
+
+
 def convert(bundle: dict, name: str = "opsgenie migration") -> Design:
     notes: list[str] = []
     teams = sorted({t["name"] for t in bundle.get("teams", [])})
@@ -99,6 +136,8 @@ def convert(bundle: dict, name: str = "opsgenie migration") -> Design:
 
     schedules: list[Schedule] = []
     team_schedule: dict[str, str] = {}
+    parts: dict[str, list[str]] = {}  # Opsgenie schedule -> PagerDuty schedules
+    taken = {slug(s["name"]) for s in bundle.get("schedules", [])}
     for s in bundle.get("schedules", []):
         owner = (s.get("ownerTeam") or {}).get("name", "")
         layers = []
@@ -118,6 +157,9 @@ def convert(bundle: dict, name: str = "opsgenie migration") -> Design:
             if not people:
                 notes.append(f"{where}: no user participants, layer skipped.")
                 continue
+            if rot.get("endDate"):
+                notes.append(f"{where}: ends {rot['endDate']} in Opsgenie, but the PagerDuty layer has "
+                             "no end date. Remove the layer or set its end before cutover.")
             secs = ROTATION_SECONDS.get(rot.get("type", "weekly"), 604800) * int(rot.get("length", 1))
             layers.append(Layer(
                 name=rot.get("name") or f"rotation {len(layers) + 1}",
@@ -127,12 +169,28 @@ def convert(bundle: dict, name: str = "opsgenie migration") -> Design:
         if not layers:
             notes.append(f"schedule '{s['name']}': nothing to migrate, skipped.")
             continue
-        # Opsgenie: later rotations win. PagerDuty: higher layers win. Order is preserved.
-        schedules.append(Schedule(name=s["name"], team=owner,
-                                  time_zone=s.get("timezone", "UTC"), layers=layers))
+        # Opsgenie pages everyone whose rotation is active. A PagerDuty schedule has one
+        # person on call at a time (the highest layer wins), so rotations that overlap
+        # must become separate schedules, all targeted by the same escalation rule.
+        names = []
+        for group in _split_overlaps(layers):
+            part, n = s["name"], len(names) + 1
+            if names:
+                part = f"{s['name']} ({n})"
+                while slug(part) in taken:
+                    n += 1
+                    part = f"{s['name']} ({n})"
+                taken.add(slug(part))
+            names.append(part)
+            schedules.append(Schedule(name=part, team=owner,
+                                      time_zone=s.get("timezone", "UTC"), layers=group))
+        parts[s["name"]] = names
+        if len(names) > 1:
+            notes.append(f"schedule '{s['name']}': rotations overlap, so it became {len(names)} "
+                         f"PagerDuty schedules ({', '.join(names)}) to keep everyone on call. "
+                         "Check each one against Opsgenie before cutover.")
         team_schedule.setdefault(owner, s["name"])
 
-    sched_names = {s.name for s in schedules}
     policies: list[EscalationPolicy] = []
     team_policy: dict[str, str] = {}
     for e in bundle.get("escalations", []):
@@ -149,11 +207,11 @@ def convert(bundle: dict, name: str = "opsgenie migration") -> Design:
             mins = int(d.get("timeAmount", 0)) * (60 if d.get("timeUnit") == "hours" else 1)
             rec = r.get("recipient", {})
             kind = rec.get("type")
-            if kind == "schedule" and rec.get("name") in sched_names:
+            if kind == "schedule" and rec.get("name") in parts:
                 if r.get("notifyType", "default") not in ("default", "all"):
                     notes.append(f"escalation '{e['name']}': notify '{r['notifyType']}' on call "
                                  "has no direct equivalent; notifying current on call.")
-                buckets.setdefault(mins, []).append(Target("schedule", rec["name"]))
+                buckets.setdefault(mins, []).extend(Target("schedule", n) for n in parts[rec["name"]])
             elif kind == "user" and rec.get("username"):
                 buckets.setdefault(mins, []).append(Target("user", rec["username"]))
                 if rec["username"] not in known:
@@ -162,7 +220,8 @@ def convert(bundle: dict, name: str = "opsgenie migration") -> Design:
             elif kind == "team":
                 tname = rec.get("name") or team_by_id.get(rec.get("id", ""), "")
                 if tname in team_schedule:
-                    buckets.setdefault(mins, []).append(Target("schedule", team_schedule[tname]))
+                    buckets.setdefault(mins, []).extend(
+                        Target("schedule", n) for n in parts[team_schedule[tname]])
                     notes.append(f"escalation '{e['name']}': team '{tname}' mapped to its "
                                  f"schedule '{team_schedule[tname]}'.")
                 else:
